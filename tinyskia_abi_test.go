@@ -30,8 +30,8 @@ func TestGeneratedABIContract(t *testing.T) {
 	}
 
 	layouts := lib.PodLayouts()
-	if len(layouts) != 3 {
-		t.Fatalf("pod layout count = %d, want 3", len(layouts))
+	if len(layouts) != 4 {
+		t.Fatalf("pod layout count = %d, want 4", len(layouts))
 	}
 	{
 		var v Color
@@ -54,8 +54,17 @@ func TestGeneratedABIContract(t *testing.T) {
 		}
 	}
 	{
+		var v GradientStop
+		if err := scarf.VerifyPodLayout(layouts[2], "GradientStop", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+			{Name: "position", Offset: unsafe.Offsetof(v.Position)},
+			{Name: "color", Offset: unsafe.Offsetof(v.Color)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	{
 		var v Transform
-		if err := scarf.VerifyPodLayout(layouts[2], "Transform", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
+		if err := scarf.VerifyPodLayout(layouts[3], "Transform", unsafe.Sizeof(v), unsafe.Alignof(v), []scarf.ExpectedFieldOffset{
 			{Name: "sx", Offset: unsafe.Offsetof(v.Sx)},
 			{Name: "kx", Offset: unsafe.Offsetof(v.Kx)},
 			{Name: "ky", Offset: unsafe.Offsetof(v.Ky)},

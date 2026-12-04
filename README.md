@@ -5,7 +5,7 @@
 
 Zero-`cgo` Go bindings for [`tiny-skia`](https://github.com/linebender/tiny-skia) powered by [`scarf`](https://github.com/ekesti/scarf).
 
-Anti-aliased CPU 2D vector drawing (paths, fills, strokes, dashes, blend modes, transforms) to premultiplied RGBA8 buffers, `*image.RGBA`, or PNG with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
+Anti-aliased CPU 2D vector drawing (paths, rounded rectangles, ovals, solid/linear/radial gradient shaders, strokes, dashes, clip masks, layer compositing, blend modes, transforms) to premultiplied RGBA8 buffers, `*image.RGBA`, or PNG with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
 
 #### Usage
 
@@ -24,24 +24,28 @@ pm.Fill(tinyskia.Color{R: 255, G: 255, B: 255, A: 255})
 
 pb := tinyskia.NewPathBuilder()
 defer pb.Close()
-pb.PushCircle(128, 128, 80)
-circle, err := pb.Finish()
+pb.PushRoundedRect(24, 24, 208, 208, 32, 32)
+card, err := pb.Finish()
 if err != nil {
 	log.Fatal(err)
 }
-defer circle.Close()
+defer card.Close()
 
-pm.FillPath(
-	circle,
-	tinyskia.SolidPaint(tinyskia.Color{R: 230, G: 57, B: 70, A: 255}),
-	tinyskia.FillRuleWinding{},
-	tinyskia.Identity(),
+paint := tinyskia.LinearGradientPaint(
+	tinyskia.Point{X: 24, Y: 24},
+	tinyskia.Point{X: 232, Y: 232},
+	[]tinyskia.GradientStop{
+		{Position: 0, Color: tinyskia.Color{R: 230, G: 57, B: 70, A: 255}},
+		{Position: 1, Color: tinyskia.Color{R: 69, G: 123, B: 157, A: 255}},
+	},
+	tinyskia.SpreadModePad,
 )
+pm.FillPath(card, paint, tinyskia.FillRuleWinding, tinyskia.Identity())
 
 img, err := pm.ToImage()
 ```
 
-For zero-copy pixel reads or PNG export, call `pm.RgbaBytes()`, `pm.CopyRgbaInto(dst)`, or `pm.EncodePng()`.
+Use `NewMask` + `FillPathMasked` / `StrokePathMasked` for clip masking, `DrawPixmap` for layer compositing with opacity and filter quality, and `RgbaBytes()`, `CopyRgbaInto(dst)`, `EncodePng()`, or `WritePNG(w)` for pixel/PNG export.
 
 ### License
 

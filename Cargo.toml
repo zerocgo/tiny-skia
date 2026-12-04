@@ -12,7 +12,7 @@ repository = "https://github.com/zerocgo/tiny-skia"
 license = "MIT"
 
 [workspace.dependencies]
-scarf = { git = "https://github.com/ekesti/scarf", rev = "7af0f5a" }
+scarf = { git = "https://github.com/ekesti/scarf", rev = "2dcade6" }
 tiny-skia = "0.12"
 
 [workspace.lints.clippy]

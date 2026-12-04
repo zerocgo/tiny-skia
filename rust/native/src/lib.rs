@@ -1,8 +1,8 @@
 #[allow(clippy::needless_pass_by_value)]
 #[scarf::bridge]
 pub mod tinyskia {
-    use std::mem;
     use std::sync::{Mutex, PoisonError};
+    use std::{mem, ptr};
 
     use scarf::OwnedBytes;
 
@@ -20,6 +20,13 @@ pub mod tinyskia {
     pub struct Point {
         pub x: f32,
         pub y: f32,
+    }
+
+    #[scarf(pod)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GradientStop {
+        pub position: f32,
+        pub color: Color,
     }
 
     #[scarf(pod)]
@@ -71,6 +78,41 @@ pub mod tinyskia {
     }
 
     #[scarf(export)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SpreadMode {
+        Pad,
+        Reflect,
+        Repeat,
+    }
+
+    #[scarf(export)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FilterQuality {
+        Nearest,
+        Bilinear,
+        Bicubic,
+    }
+
+    #[scarf(export)]
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Shader {
+        Solid(Color),
+        LinearGradient {
+            start: Point,
+            end: Point,
+            stops: Vec<GradientStop>,
+            spread: SpreadMode,
+        },
+        RadialGradient {
+            start: Point,
+            end: Point,
+            radius: f32,
+            stops: Vec<GradientStop>,
+            spread: SpreadMode,
+        },
+    }
+
+    #[scarf(export)]
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum SkiaError {
         InvalidDimensions { width: u32, height: u32 },
@@ -80,9 +122,9 @@ pub mod tinyskia {
     }
 
     #[scarf(record)]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq)]
     pub struct Paint {
-        pub color: Color,
+        pub shader: Shader,
         pub anti_alias: bool,
         pub blend_mode: BlendMode,
     }
@@ -109,12 +151,21 @@ pub mod tinyskia {
     }
 
     #[scarf(object)]
+    pub struct Mask {
+        inner: Mutex<::tiny_skia::Mask>,
+    }
+
+    #[scarf(object)]
     pub struct Pixmap {
         inner: Mutex<::tiny_skia::Pixmap>,
     }
 
     fn to_ts_color(color: Color) -> ::tiny_skia::Color {
         ::tiny_skia::Color::from_rgba8(color.r, color.g, color.b, color.a)
+    }
+
+    fn to_ts_point(point: Point) -> ::tiny_skia::Point {
+        ::tiny_skia::Point::from_xy(point.x, point.y)
     }
 
     fn to_ts_transform(t: Transform) -> ::tiny_skia::Transform {
@@ -165,12 +216,66 @@ pub mod tinyskia {
         }
     }
 
-    fn to_ts_paint(paint: Paint) -> ::tiny_skia::Paint<'static> {
-        let mut out = ::tiny_skia::Paint::default();
-        out.set_color(to_ts_color(paint.color));
-        out.anti_alias = paint.anti_alias;
-        out.blend_mode = to_ts_blend_mode(paint.blend_mode);
-        out
+    fn to_ts_spread_mode(mode: SpreadMode) -> ::tiny_skia::SpreadMode {
+        match mode {
+            SpreadMode::Pad => ::tiny_skia::SpreadMode::Pad,
+            SpreadMode::Reflect => ::tiny_skia::SpreadMode::Reflect,
+            SpreadMode::Repeat => ::tiny_skia::SpreadMode::Repeat,
+        }
+    }
+
+    fn to_ts_filter_quality(quality: FilterQuality) -> ::tiny_skia::FilterQuality {
+        match quality {
+            FilterQuality::Nearest => ::tiny_skia::FilterQuality::Nearest,
+            FilterQuality::Bilinear => ::tiny_skia::FilterQuality::Bilinear,
+            FilterQuality::Bicubic => ::tiny_skia::FilterQuality::Bicubic,
+        }
+    }
+
+    fn to_ts_stops(stops: Vec<GradientStop>) -> Vec<::tiny_skia::GradientStop> {
+        stops
+            .into_iter()
+            .map(|stop| ::tiny_skia::GradientStop::new(stop.position, to_ts_color(stop.color)))
+            .collect()
+    }
+
+    fn to_ts_paint(paint: Paint) -> Option<::tiny_skia::Paint<'static>> {
+        let shader = match paint.shader {
+            Shader::Solid(color) => ::tiny_skia::Shader::SolidColor(to_ts_color(color)),
+            Shader::LinearGradient {
+                start,
+                end,
+                stops,
+                spread,
+            } => ::tiny_skia::LinearGradient::new(
+                to_ts_point(start),
+                to_ts_point(end),
+                to_ts_stops(stops),
+                to_ts_spread_mode(spread),
+                ::tiny_skia::Transform::identity(),
+            )?,
+            Shader::RadialGradient {
+                start,
+                end,
+                radius,
+                stops,
+                spread,
+            } => ::tiny_skia::RadialGradient::new(
+                to_ts_point(start),
+                0.0,
+                to_ts_point(end),
+                radius,
+                to_ts_stops(stops),
+                to_ts_spread_mode(spread),
+                ::tiny_skia::Transform::identity(),
+            )?,
+        };
+        Some(::tiny_skia::Paint {
+            shader,
+            anti_alias: paint.anti_alias,
+            blend_mode: to_ts_blend_mode(paint.blend_mode),
+            ..::tiny_skia::Paint::default()
+        })
     }
 
     fn to_ts_stroke(stroke: Stroke) -> ::tiny_skia::Stroke {
@@ -247,6 +352,70 @@ pub mod tinyskia {
         }
 
         #[scarf(export)]
+        pub fn push_rounded_rect(&self, x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) {
+            // 4/3 * (sqrt(2) - 1): cubic Bezier approximation factor for a
+            // 90-degree arc.
+            const KAPPA: f32 = 0.552_284_8;
+
+            let Some(rect) = ::tiny_skia::Rect::from_xywh(x, y, w, h) else {
+                return;
+            };
+            if !rx.is_finite() || !ry.is_finite() {
+                return;
+            }
+            let rx = rx.clamp(0.0, w * 0.5);
+            let ry = ry.clamp(0.0, h * 0.5);
+
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if rx <= 0.0 || ry <= 0.0 {
+                guard.push_rect(rect);
+                return;
+            }
+
+            let left = rect.left();
+            let top = rect.top();
+            let right = rect.right();
+            let bottom = rect.bottom();
+            let cx = rx * KAPPA;
+            let cy = ry * KAPPA;
+
+            guard.move_to(left + rx, top);
+            guard.line_to(right - rx, top);
+            guard.cubic_to(right - rx + cx, top, right, top + ry - cy, right, top + ry);
+            guard.line_to(right, bottom - ry);
+            guard.cubic_to(
+                right,
+                bottom - ry + cy,
+                right - rx + cx,
+                bottom,
+                right - rx,
+                bottom,
+            );
+            guard.line_to(left + rx, bottom);
+            guard.cubic_to(
+                left + rx - cx,
+                bottom,
+                left,
+                bottom - ry + cy,
+                left,
+                bottom - ry,
+            );
+            guard.line_to(left, top + ry);
+            guard.cubic_to(left, top + ry - cy, left + rx - cx, top, left + rx, top);
+            guard.close();
+        }
+
+        #[scarf(export)]
+        pub fn push_oval(&self, x: f32, y: f32, w: f32, h: f32) {
+            if let Some(rect) = ::tiny_skia::Rect::from_xywh(x, y, w, h) {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_oval(rect);
+            }
+        }
+
+        #[scarf(export)]
         pub fn push_circle(&self, x: f32, y: f32, r: f32) {
             self.inner
                 .lock()
@@ -262,6 +431,81 @@ pub mod tinyskia {
                 .finish()
                 .ok_or_else(|| SkiaError::InvalidPath("empty or invalid path".to_string()))?;
             Ok(Path { inner: path })
+        }
+    }
+
+    impl Mask {
+        #[scarf(export)]
+        pub fn new(width: u32, height: u32) -> Result<Self, SkiaError> {
+            let mask = ::tiny_skia::Mask::new(width, height)
+                .ok_or(SkiaError::InvalidDimensions { width, height })?;
+            Ok(Self {
+                inner: Mutex::new(mask),
+            })
+        }
+
+        #[scarf(export)]
+        pub fn width(&self) -> u32 {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .width()
+        }
+
+        #[scarf(export)]
+        pub fn height(&self) -> u32 {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .height()
+        }
+
+        #[scarf(export)]
+        pub fn fill_path(
+            &self,
+            path: &Path,
+            rule: FillRule,
+            anti_alias: bool,
+            transform: Transform,
+        ) {
+            let ts_rule = to_ts_fill_rule(rule);
+            let ts_transform = to_ts_transform(transform);
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .fill_path(&path.inner, ts_rule, anti_alias, ts_transform);
+        }
+
+        #[scarf(export)]
+        pub fn intersect_path(
+            &self,
+            path: &Path,
+            rule: FillRule,
+            anti_alias: bool,
+            transform: Transform,
+        ) {
+            let ts_rule = to_ts_fill_rule(rule);
+            let ts_transform = to_ts_transform(transform);
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .intersect_path(&path.inner, ts_rule, anti_alias, ts_transform);
+        }
+
+        #[scarf(export)]
+        pub fn invert(&self) {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invert();
+        }
+
+        #[scarf(export)]
+        pub fn clear(&self) {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
         }
     }
 
@@ -321,7 +565,9 @@ pub mod tinyskia {
             let Some(rect) = ::tiny_skia::Rect::from_xywh(x, y, w, h) else {
                 return;
             };
-            let ts_paint = to_ts_paint(paint);
+            let Some(ts_paint) = to_ts_paint(paint) else {
+                return;
+            };
             let ts_transform = to_ts_transform(transform);
             self.inner
                 .lock()
@@ -331,7 +577,9 @@ pub mod tinyskia {
 
         #[scarf(export)]
         pub fn fill_path(&self, path: &Path, paint: Paint, rule: FillRule, transform: Transform) {
-            let ts_paint = to_ts_paint(paint);
+            let Some(ts_paint) = to_ts_paint(paint) else {
+                return;
+            };
             let ts_rule = to_ts_fill_rule(rule);
             let ts_transform = to_ts_transform(transform);
             self.inner
@@ -341,14 +589,113 @@ pub mod tinyskia {
         }
 
         #[scarf(export)]
+        pub fn fill_path_masked(
+            &self,
+            path: &Path,
+            paint: Paint,
+            rule: FillRule,
+            transform: Transform,
+            mask: &Mask,
+        ) {
+            let Some(ts_paint) = to_ts_paint(paint) else {
+                return;
+            };
+            let ts_rule = to_ts_fill_rule(rule);
+            let ts_transform = to_ts_transform(transform);
+            let mask_guard = mask.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .fill_path(
+                    &path.inner,
+                    &ts_paint,
+                    ts_rule,
+                    ts_transform,
+                    Some(&mask_guard),
+                );
+        }
+
+        #[scarf(export)]
         pub fn stroke_path(&self, path: &Path, paint: Paint, stroke: Stroke, transform: Transform) {
-            let ts_paint = to_ts_paint(paint);
+            let Some(ts_paint) = to_ts_paint(paint) else {
+                return;
+            };
             let ts_stroke = to_ts_stroke(stroke);
             let ts_transform = to_ts_transform(transform);
             self.inner
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .stroke_path(&path.inner, &ts_paint, &ts_stroke, ts_transform, None);
+        }
+
+        #[scarf(export)]
+        pub fn stroke_path_masked(
+            &self,
+            path: &Path,
+            paint: Paint,
+            stroke: Stroke,
+            transform: Transform,
+            mask: &Mask,
+        ) {
+            let Some(ts_paint) = to_ts_paint(paint) else {
+                return;
+            };
+            let ts_stroke = to_ts_stroke(stroke);
+            let ts_transform = to_ts_transform(transform);
+            let mask_guard = mask.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stroke_path(
+                    &path.inner,
+                    &ts_paint,
+                    &ts_stroke,
+                    ts_transform,
+                    Some(&mask_guard),
+                );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[scarf(export)]
+        pub fn draw_pixmap(
+            &self,
+            x: i32,
+            y: i32,
+            src: &Self,
+            opacity: f32,
+            blend_mode: BlendMode,
+            quality: FilterQuality,
+            transform: Transform,
+        ) {
+            let paint = ::tiny_skia::PixmapPaint {
+                opacity: opacity.clamp(0.0, 1.0),
+                blend_mode: to_ts_blend_mode(blend_mode),
+                quality: to_ts_filter_quality(quality),
+            };
+            let ts_transform = to_ts_transform(transform);
+            if ptr::eq(self, src) {
+                let cloned = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                self.inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .draw_pixmap(x, y, cloned.as_ref(), &paint, ts_transform, None);
+                return;
+            }
+            let (mut dst_guard, src_guard) =
+                if ptr::from_ref(self).addr() < ptr::from_ref(src).addr() {
+                    let dst = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    let src = src.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    (dst, src)
+                } else {
+                    let src = src.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    let dst = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    (dst, src)
+                };
+            dst_guard.draw_pixmap(x, y, src_guard.as_ref(), &paint, ts_transform, None);
         }
 
         #[scarf(export)]
@@ -385,8 +732,8 @@ pub mod tinyskia {
 #[cfg(test)]
 mod tests {
     use super::tinyskia::{
-        BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, SkiaError,
-        Stroke, Transform,
+        BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, Mask, Paint,
+        PathBuilder, Pixmap, Point, Shader, SkiaError, SpreadMode, Stroke, Transform,
     };
 
     const IDENTITY: Transform = Transform {
@@ -400,7 +747,7 @@ mod tests {
 
     fn solid(r: u8, g: u8, b: u8, a: u8) -> Paint {
         Paint {
-            color: Color { r, g, b, a },
+            shader: Shader::Solid(Color { r, g, b, a }),
             anti_alias: true,
             blend_mode: BlendMode::SourceOver,
         }
@@ -426,6 +773,157 @@ mod tests {
         assert_eq!(&bytes[left_idx..left_idx + 4], &[255, 0, 0, 255]);
         let right_idx = (16 * 32 + 24) * 4;
         assert_eq!(&bytes[right_idx..right_idx + 4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn fills_linear_and_radial_gradients() {
+        let pm = Pixmap::new(64, 32).unwrap();
+        let linear = Paint {
+            shader: Shader::LinearGradient {
+                start: Point { x: 0.0, y: 0.0 },
+                end: Point { x: 64.0, y: 0.0 },
+                stops: vec![
+                    GradientStop {
+                        position: 0.0,
+                        color: Color {
+                            r: 255,
+                            g: 0,
+                            b: 0,
+                            a: 255,
+                        },
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: Color {
+                            r: 0,
+                            g: 0,
+                            b: 255,
+                            a: 255,
+                        },
+                    },
+                ],
+                spread: SpreadMode::Pad,
+            },
+            anti_alias: true,
+            blend_mode: BlendMode::SourceOver,
+        };
+        pm.fill_rect(0.0, 0.0, 64.0, 32.0, linear, IDENTITY);
+
+        let bytes = pm.rgba_bytes();
+        let left = (16 * 64 + 1) * 4;
+        let mid = (16 * 64 + 32) * 4;
+        let right = (16 * 64 + 62) * 4;
+        assert!(bytes[left] > 230 && bytes[left + 2] < 25);
+        assert!((100..=155).contains(&bytes[mid]) && (100..=155).contains(&bytes[mid + 2]));
+        assert!(bytes[right] < 25 && bytes[right + 2] > 230);
+
+        let radial_pm = Pixmap::new(64, 64).unwrap();
+        let radial = Paint {
+            shader: Shader::RadialGradient {
+                start: Point { x: 32.0, y: 32.0 },
+                end: Point { x: 32.0, y: 32.0 },
+                radius: 32.0,
+                stops: vec![
+                    GradientStop {
+                        position: 0.0,
+                        color: Color {
+                            r: 0,
+                            g: 255,
+                            b: 0,
+                            a: 255,
+                        },
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: Color {
+                            r: 255,
+                            g: 0,
+                            b: 0,
+                            a: 255,
+                        },
+                    },
+                ],
+                spread: SpreadMode::Pad,
+            },
+            anti_alias: true,
+            blend_mode: BlendMode::SourceOver,
+        };
+        radial_pm.fill_rect(0.0, 0.0, 64.0, 64.0, radial, IDENTITY);
+        let rbytes = radial_pm.rgba_bytes();
+        let center = (32 * 64 + 32) * 4;
+        let edge = (32 * 64 + 63) * 4;
+        assert!(rbytes[center + 1] > 230 && rbytes[center] < 25);
+        assert!(rbytes[edge] > 230 && rbytes[edge + 1] < 25);
+    }
+
+    #[test]
+    fn clips_with_mask_and_composites_pixmaps() {
+        let pm = Pixmap::new(32, 32).unwrap();
+        let mask = Mask::new(32, 32).unwrap();
+
+        let pb = PathBuilder::new();
+        pb.push_rect(8.0, 8.0, 16.0, 16.0);
+        let clip_rect = pb.finish().unwrap();
+        mask.fill_path(&clip_rect, FillRule::Winding, false, IDENTITY);
+
+        pb.push_rect(0.0, 0.0, 32.0, 32.0);
+        let full = pb.finish().unwrap();
+        pm.fill_path_masked(
+            &full,
+            solid(255, 0, 0, 255),
+            FillRule::Winding,
+            IDENTITY,
+            &mask,
+        );
+
+        let bytes = pm.rgba_bytes();
+        let inside = (16 * 32 + 16) * 4;
+        let outside = (2 * 32 + 2) * 4;
+        assert_eq!(&bytes[inside..inside + 4], &[255, 0, 0, 255]);
+        assert_eq!(&bytes[outside..outside + 4], &[0, 0, 0, 0]);
+
+        let overlay = Pixmap::new(32, 32).unwrap();
+        overlay.fill(Color {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 255,
+        });
+        pm.draw_pixmap(
+            0,
+            0,
+            &overlay,
+            0.5,
+            BlendMode::SourceOver,
+            FilterQuality::Bilinear,
+            IDENTITY,
+        );
+        let comp = pm.rgba_bytes();
+        // Red (255, 0, 0) under 50% blue (0, 0, 255) -> ~127 red, ~128 blue.
+        assert!((115..=140).contains(&comp[inside]) && (115..=140).contains(&comp[inside + 2]));
+    }
+
+    #[test]
+    fn rounded_rect_and_oval_shapes() {
+        let pm = Pixmap::new(64, 32).unwrap();
+        let pb = PathBuilder::new();
+        pb.push_rounded_rect(0.0, 0.0, 32.0, 32.0, 8.0, 8.0);
+        let rrect = pb.finish().unwrap();
+        pm.fill_path(&rrect, solid(255, 0, 0, 255), FillRule::Winding, IDENTITY);
+
+        pb.push_oval(32.0, 4.0, 32.0, 24.0);
+        let oval = pb.finish().unwrap();
+        pm.fill_path(&oval, solid(0, 255, 0, 255), FillRule::Winding, IDENTITY);
+
+        let bytes = pm.rgba_bytes();
+        let rrect_center = (16 * 64 + 16) * 4;
+        let rrect_corner = 0; // (0, 0) clipped by rx=ry=8 rounded corner
+        let oval_center = (16 * 64 + 48) * 4;
+        let oval_corner = (4 * 64 + 32) * 4;
+        assert_eq!(&bytes[rrect_center..rrect_center + 4], &[255, 0, 0, 255]);
+        assert_eq!(&bytes[rrect_corner..rrect_corner + 4], &[0, 0, 0, 0]);
+        assert_eq!(&bytes[oval_center..oval_center + 4], &[0, 255, 0, 255]);
+        assert_eq!(&bytes[oval_corner..oval_corner + 4], &[0, 0, 0, 0]);
     }
 
     #[test]
@@ -475,6 +973,13 @@ mod tests {
             Some(SkiaError::InvalidDimensions {
                 width: 0,
                 height: 16,
+            })
+        );
+        assert_eq!(
+            Mask::new(16, 0).err(),
+            Some(SkiaError::InvalidDimensions {
+                width: 16,
+                height: 0,
             })
         );
 
