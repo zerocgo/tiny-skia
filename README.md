@@ -47,6 +47,17 @@ img, err := pm.ToImage()
 
 Use `NewMask` + `FillPathMasked` / `StrokePathMasked` for clip masking, `DrawPixmap` for layer compositing with opacity and filter quality, and `RgbaBytes()`, `CopyRgbaInto(dst)`, `EncodePng()`, or `WritePNG(w)` for pixel/PNG export.
 
+#### Benchmarks
+
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, release `cdylib` with `lto = "fat"`, reproducible via `just bench`):
+
+| Workload | Time/op | Go Heap Allocs |
+| --- | ---: | ---: |
+| `FillRect` 512x512 linear gradient | `1.06 ms` | `0 B` (`0 allocs`) |
+| `FillPath` 16-point star on 512x512 | `399 µs` | `0 B` (`0 allocs`) |
+| `StrokePath` 16-point star on 512x512 | `525 µs` | `0 B` (`0 allocs`) |
+| `CopyRgbaInto` 512x512 (1 MB readout) | `19.7 µs` (`53.3 GB/s`) | `0 B` (`0 allocs`) |
+
 ### License
 
 [MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️
